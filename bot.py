@@ -1,7 +1,10 @@
 import asyncio
 import io
+import logging
 import os
+import time
 from deep_translator import GoogleTranslator
+from deep_translator.exceptions import TooManyRequests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -13,6 +16,9 @@ from telegram.ext import (
 )
 
 from converter import build_output_files
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 AUTO_START_SECONDS = 90
@@ -43,9 +49,9 @@ def get_defaults(context: ContextTypes.DEFAULT_TYPE) -> dict:
         {
             "format": "SAME",
             "split": "0",
-            "lang_code": "hi",
-            "lang_name": "Hindi",
-            "lang_flag": "🇮🇳",
+            "lang_code": "ne",
+            "lang_name": "Nepali",
+            "lang_flag": "🇳🇵",
         },
     )
 
@@ -118,14 +124,28 @@ def resolve_target_format(state: dict) -> str:
     return ext if ext in {"EPUB", "PDF", "DOCX", "TXT", "HTML"} else "TXT"
 
 
-def translate_large_text(text: str, target: str = "hi") -> str:
+def translate_large_text(text: str, target: str = "ne") -> str:
     translator = GoogleTranslator(source="auto", target=target)
     chunks = []
-    step = 4000
+    step = 4500
     for i in range(0, len(text), step):
         part = text[i : i + step]
         if part.strip():
-            chunks.append(translator.translate(part))
+            for attempt in range(3):
+                try:
+                    translated_part = translator.translate(part)
+                    if translated_part:
+                        chunks.append(translated_part)
+                    break
+                except TooManyRequests:
+                    if attempt == 2:
+                        raise
+                    time.sleep(3 * (attempt + 1))
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(2 * (attempt + 1))
+            time.sleep(1.5)
     return "\n".join(chunks)
 
 
@@ -135,33 +155,57 @@ async def run_translation(chat_id: int, message_id: int, context: ContextTypes.D
         return
     job["started"] = True
 
-    await context.bot.edit_message_text(
-        chat_id=chat_id,
-        message_id=message_id,
-        text=f"⏳ Translating {job['file_name']} to {job['lang_name']}...",
-    )
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=f"⏳ Translating {job['file_name']} to {job['lang_name']}...",
+        )
 
-    tg_file = await context.bot.get_file(job["file_id"])
-    raw_bytes = await tg_file.download_as_bytearray()
-    text = raw_bytes.decode("utf-8", errors="ignore")
+        tg_file = await context.bot.get_file(job["file_id"])
+        raw_bytes = await tg_file.download_as_bytearray()
+        text = raw_bytes.decode("utf-8", errors="ignore").strip()
 
-    translated = await asyncio.to_thread(translate_large_text, text, job["lang_code"])
-    target_fmt = resolve_target_format(job)
+        if not text:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text="⚠️ File is empty or readable text could not be extracted.",
+            )
+            return
 
-    files = await asyncio.to_thread(
-        build_output_files,
-        translated,
-        target_fmt,
-        f"translated_{job['file_name']}",
-        job["split"],
-    )
+        translated = await asyncio.to_thread(translate_large_text, text, job["lang_code"])
+        target_fmt = resolve_target_format(job)
 
-    total = len(files)
-    for idx, (out_name, out_bytes) in enumerate(files, start=1):
-        bio = io.BytesIO(out_bytes)
-        bio.name = out_name
-        caption = f"✅ Done ({idx}/{total}) — {target_fmt}" if total > 1 else f"✅ Translation complete ({target_fmt})!"
-        await context.bot.send_document(chat_id=chat_id, document=bio, caption=caption)
+        files = await asyncio.to_thread(
+            build_output_files,
+            translated,
+            target_fmt,
+            f"translated_{job['file_name']}",
+            job["split"],
+        )
+
+        total = len(files)
+        for idx, (out_name, out_bytes) in enumerate(files, start=1):
+            bio = io.BytesIO(out_bytes)
+            bio.name = out_name
+            caption = f"✅ Done ({idx}/{total}) — {target_fmt}" if total > 1 else f"✅ Translation complete ({target_fmt})!"
+            await context.bot.send_document(chat_id=chat_id, document=bio, caption=caption)
+
+    except TooManyRequests:
+        logger.warning("Translation rate limit hit for chat_id=%s", chat_id)
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text="⏳ Translation rate limit reached. Please try again in a few minutes or with a smaller file.",
+        )
+    except Exception:
+        logger.exception("Translation failed for chat_id=%s", chat_id)
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text="❌ Something went wrong while translating. Please try again.",
+        )
 
 
 async def auto_start_worker(chat_id: int, message_id: int, context: ContextTypes.DEFAULT_TYPE):
@@ -278,6 +322,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ Please enter a valid positive number in MB (for example: 15).")
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.exception("Unhandled Telegram update error", exc_info=context.error)
+
+
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
@@ -285,9 +333,11 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_error_handler(error_handler)
     app.run_polling()
 
 
 if __name__ == "__main__":
     main()
-  
+    
+    
