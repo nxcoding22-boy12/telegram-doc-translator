@@ -18,7 +18,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 AUTO_START_SECONDS = 90
 
 LANGUAGES = {
-    "ne": ("nepal", "🇳🇵"),
+    "ne": ("Nepali", "🇳🇵"),
     "hi": ("Hindi", "🇮🇳"),
     "en": ("English", "🇬🇧"),
     "bn": ("Bengali", "🇮🇳"),
